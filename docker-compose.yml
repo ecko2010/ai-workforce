@@ -1,0 +1,25 @@
+services:
+  ai-workforce:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-workforce
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_PATH: /data/ai_workforce.db
+    volumes:
+      - ai_workforce_data:/data
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+volumes:
+  ai_workforce_data:
