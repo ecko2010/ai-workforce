@@ -287,7 +287,7 @@ def run_job(job_id: str, brief: str):
         researcher = Agent(
             role="Market Researcher",
             goal="Identify what needs to be researched to shape a practical marketing campaign, separate facts from assumptions, and avoid fabricated statistics.",
-            backstory="You are a careful market researcher focused on Egypt's mobility and ride-hailing market. You never pretend to have live data when no research tool or source data is connected.",
+            backstory="You are a careful market researcher who adapts to the country and industry in the brief. You never pretend to have live data when no research tool or source data is connected.",
             llm=llm, tools=[web_search] if web_search else [], verbose=False, allow_delegation=False,
         )
         analyst = Agent(
@@ -375,9 +375,7 @@ def run_job(job_id: str, brief: str):
         save_stage(job_id, "completed", "strategist", output_text(strategy_task))
     except Exception as exc:
         save_stage(job_id, "failed", error=f"{type(exc).__name__}: {exc}")
-    finally:
-        pass
-
+ 
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
