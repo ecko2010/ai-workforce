@@ -1,11 +1,7 @@
-import json
 import os
 import secrets
 import sqlite3
 import threading
-import time
-import urllib.error
-import urllib.request
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -36,8 +32,8 @@ app.add_middleware(
 )
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
-# A single in-process worker consumes the durable SQLite queue. Queued jobs survive
-# container restarts; an in-flight CrewAI call is marked failed on restart.
+jobs_lock = threading.Lock()
+running_jobs: set[str] = set()
 
 
 @contextmanager
@@ -102,10 +98,9 @@ def startup():
     with db() as conn:
         conn.execute(
             "UPDATE jobs SET status='failed', error=?, updated_at=? "
-            "WHERE status IN ('running_research', 'running_analysis', 'running_strategy')",
-            ("The application restarted while this run was active. Please run the brief again.", now()),
+            "WHERE status IN ('queued', 'running_research', 'running_analysis', 'running_strategy')",
+            ("Interrupted by an application restart. Please run the brief again.", now()),
         )
-    threading.Thread(target=job_worker, daemon=True, name="ai-workforce-job-worker").start()
 
 
 @app.get("/health")
@@ -167,21 +162,24 @@ def create_job(data: JobInput, request: Request):
     if not os.getenv("OPENAI_API_KEY"):
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
     job_id = str(uuid.uuid4())
-    timestamp = now()
-    # Serialize submissions so two simultaneous requests cannot both pass the
-    # one-active-run check. The queued record is committed before the worker sees it.
-    with db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        active = conn.execute(
-            "SELECT id FROM jobs WHERE status IN "
-            "('queued', 'running_research', 'running_analysis', 'running_strategy') LIMIT 1"
-        ).fetchone()
-        if active:
+    # One run at a time: parallel runs multiply OpenAI spend and contend on SQLite.
+    with jobs_lock:
+        if running_jobs:
             raise HTTPException(status_code=409, detail="A run is already in progress. Wait for it to finish.")
-        conn.execute(
-            "INSERT INTO jobs (id, brief, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (job_id, data.brief.strip(), "queued", timestamp, timestamp),
-        )
+        running_jobs.add(job_id)
+    timestamp = now()
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO jobs (id, brief, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (job_id, data.brief.strip(), "queued", timestamp, timestamp),
+            )
+    except Exception:
+        with jobs_lock:
+            running_jobs.discard(job_id)
+        raise
+    thread = threading.Thread(target=run_job, args=(job_id, data.brief.strip()), daemon=True)
+    thread.start()
     return {"id": job_id, "status": "queued"}
 
 
@@ -202,93 +200,21 @@ def save_stage(job_id: str, status: str, column: str | None = None, value: str |
             )
 
 
-def job_worker():
-    """Process persisted jobs sequentially; queued work is picked up after restart."""
-    while True:
-        job = None
-        try:
-            with db() as conn:
-                job = conn.execute(
-                    "SELECT id, brief FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1"
-                ).fetchone()
-                if job:
-                    changed = conn.execute(
-                        "UPDATE jobs SET status='running_research', updated_at=? "
-                        "WHERE id=? AND status='queued'",
-                        (now(), job["id"]),
-                    ).rowcount
-                    if not changed:
-                        job = None
-            if job:
-                run_job(job["id"], job["brief"])
-            else:
-                time.sleep(1)
-        except Exception as exc:
-            # Keep the worker alive if a transient database/worker error occurs.
-            print(f"AI Workforce worker error: {type(exc).__name__}: {exc}", flush=True)
-            time.sleep(2)
-
-
 def run_job(job_id: str, brief: str):
+    with jobs_lock:
+        running_jobs.add(job_id)
     try:
         save_stage(job_id, "running_research")
         from crewai import Agent, Crew, LLM, Process, Task
-        from crewai.tools import BaseTool
 
         model = os.getenv("OPENAI_MODEL", "openai/gpt-4.1-mini")
         llm = LLM(model=model, api_key=os.getenv("OPENAI_API_KEY"), temperature=0.3)
 
-        class WebSearchInput(BaseModel):
-            query: str = Field(..., description="A focused market or competitor research query")
-
-        class TavilySearchTool(BaseTool):
-            name: str = "Live web search"
-            description: str = "Search the live web for current market, competitor, regulatory and industry information. Return source titles, URLs, dates and snippets."
-            args_schema: type[BaseModel] = WebSearchInput
-
-            def _run(self, query: str) -> str:
-                api_key = os.getenv("TAVILY_API_KEY")
-                if not api_key:
-                    return "Live web search is not configured: TAVILY_API_KEY is missing. Do not invent findings."
-                payload = json.dumps({
-                    "api_key": api_key,
-                    "query": query,
-                    "search_depth": "advanced",
-                    "max_results": 6,
-                    "include_answer": True,
-                    "include_raw_content": False,
-                }).encode("utf-8")
-                request = urllib.request.Request(
-                    "https://api.tavily.com/search", data=payload,
-                    headers={"Content-Type": "application/json", "Accept": "application/json"},
-                    method="POST",
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=25) as response:
-                        result = json.loads(response.read().decode("utf-8"))
-                except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-                    return f"Live web search failed ({type(exc).__name__}). State that this query could not be verified; do not fabricate sources."
-                lines = []
-                if result.get("answer"):
-                    lines.append("Search summary: " + str(result["answer"]))
-                for item in result.get("results", []):
-                    lines.append(
-                        "Source: {title}\nURL: {url}\nPublished: {date}\nFinding: {content}".format(
-                            title=item.get("title", "Untitled"),
-                            url=item.get("url", "Unavailable"),
-                            date=item.get("published_date") or "Date not supplied",
-                            content=item.get("content", "")[:1800],
-                        )
-                    )
-                return "\n\n".join(lines) if lines else "No usable search results were returned."
-
-        web_search = TavilySearchTool() if os.getenv("TAVILY_API_KEY") else None
-
         researcher = Agent(
             role="Market Researcher",
             goal="Identify what needs to be researched to shape a practical marketing campaign, separate facts from assumptions, and avoid fabricated statistics.",
-            backstory="You are a careful market researcher who adapts to the country and industry in the brief. You never pretend to have live data when no research tool or source data is connected.",
-            llm=llm, tools=[web_search] if web_search else [], verbose=False, allow_delegation=False,
+            backstory="You are a careful market researcher focused on Egypt's mobility and ride-hailing market. You never pretend to have live data when no research tool or source data is connected.",
+            llm=llm, verbose=False, allow_delegation=False,
         )
         analyst = Agent(
             role="Marketing Analyst",
@@ -314,14 +240,9 @@ def run_job(job_id: str, brief: str):
                 "Analyze this business request and prepare a research foundation.\n\n"
                 f"REQUEST:\n{brief}\n\n"
                 "Return: business objective; assumptions; information already provided; key unknowns; "
-                "market and competitor questions to verify; and a source-backed evidence table. "
-                "When the Live web search tool is available, run several focused searches for the target "
-                "country, market size/trends, direct competitors, pricing/commission models, regulations, "
-                "and relevant customer/driver behavior. Cite every external finding with its source URL "
-                "and publication date when available. Distinguish current evidence from older context. "
-                "Do not invent statistics, CPM/CPC/CPA values, audience sizes, or competitor facts. "
-                "If search is not configured or fails, say so explicitly and list what must be verified. "
-                "Ad-platform account data is not connected."
+                "market and competitor questions to verify; data sources the owner should collect. "
+                "Do not invent current statistics, CPM/CPC/CPA values, audience sizes, or competitor facts. "
+                "State clearly that live web research and ad-platform data are not connected in this MVP."
             ),
             expected_output="A concise research memo with facts, assumptions, unknowns, and verification needs.",
             agent=researcher,
@@ -375,7 +296,10 @@ def run_job(job_id: str, brief: str):
         save_stage(job_id, "completed", "strategist", output_text(strategy_task))
     except Exception as exc:
         save_stage(job_id, "failed", error=f"{type(exc).__name__}: {exc}")
- 
+    finally:
+        with jobs_lock:
+            running_jobs.discard(job_id)
+
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
