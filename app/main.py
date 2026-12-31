@@ -1,8 +1,11 @@
+import json
 import os
 import secrets
 import sqlite3
 import threading
 import uuid
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -16,6 +19,69 @@ from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import RedirectResponse
 
 load_dotenv()
+
+
+class TavilySearchInput(BaseModel):
+    query: str = Field(min_length=3, max_length=500, description="A focused web search query.")
+
+
+try:
+    from crewai.tools import BaseTool
+
+    class TavilySearchTool(BaseTool):
+        name: str = "Web Search"
+        description: str = (
+            "Search the live web for current market, competitor, product, pricing, and regulatory information. "
+            "Use focused queries. Treat results as evidence to verify, not as unquestionable truth."
+        )
+        args_schema: type[BaseModel] = TavilySearchInput
+
+        def _run(self, query: str) -> str:
+            api_key = os.getenv("TAVILY_API_KEY", "").strip()
+            if not api_key:
+                return "LIVE_SEARCH_UNAVAILABLE: TAVILY_API_KEY is not configured. Do not claim live verification."
+            payload = {
+                "api_key": api_key,
+                "query": query,
+                "search_depth": "advanced",
+                "topic": "general",
+                "max_results": 6,
+                "include_answer": True,
+                "include_raw_content": False,
+            }
+            request = urllib.request.Request(
+                "https://api.tavily.com/search",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="replace")[:1000]
+                return f"TAVILY_HTTP_ERROR ({exc.code}): {detail}"
+            except Exception as exc:
+                return f"TAVILY_SEARCH_ERROR ({type(exc).__name__}): {exc}"
+
+            results = []
+            for item in data.get("results", []):
+                results.append({
+                    "title": item.get("title"),
+                    "url": item.get("url"),
+                    "published_date": item.get("published_date"),
+                    "score": item.get("score"),
+                    "content": (item.get("content") or "")[:3500],
+                })
+            return json.dumps({
+                "query": query,
+                "answer": data.get("answer"),
+                "results": results,
+                "note": "Verify dates and claims against the linked pages; search snippets may be incomplete.",
+            }, ensure_ascii=False, indent=2)
+
+except ImportError:
+    TavilySearchTool = None
 
 APP_NAME = os.getenv("APP_NAME", "AI Workforce")
 USERNAME = os.getenv("APP_USERNAME", "admin")
@@ -210,10 +276,15 @@ def run_job(job_id: str, brief: str):
         model = os.getenv("OPENAI_MODEL", "openai/gpt-4.1-mini")
         llm = LLM(model=model, api_key=os.getenv("OPENAI_API_KEY"), temperature=0.3)
 
+        researcher_tools = []
+        if os.getenv("TAVILY_API_KEY", "").strip() and TavilySearchTool is not None:
+            researcher_tools.append(TavilySearchTool())
+
         researcher = Agent(
             role="Market Researcher",
-            goal="Identify what needs to be researched to shape a practical marketing campaign, separate facts from assumptions, and avoid fabricated statistics.",
-            backstory="You are a careful market researcher focused on Egypt's mobility and ride-hailing market. You never pretend to have live data when no research tool or source data is connected.",
+            goal="Research the live Egyptian mobility and ride-hailing market, identify competitors and opportunities, and support material claims with traceable web sources.",
+            backstory="You are a rigorous market researcher. You distinguish verified facts, dated source claims, assumptions, and unknowns. You never invent market shares, prices, audience sizes, or advertising costs.",
+            tools=researcher_tools,
             llm=llm, verbose=False, allow_delegation=False,
         )
         analyst = Agent(
@@ -239,10 +310,16 @@ def run_job(job_id: str, brief: str):
             description=(
                 "Analyze this business request and prepare a research foundation.\n\n"
                 f"REQUEST:\n{brief}\n\n"
-                "Return: business objective; assumptions; information already provided; key unknowns; "
-                "market and competitor questions to verify; data sources the owner should collect. "
-                "Do not invent current statistics, CPM/CPC/CPA values, audience sizes, or competitor facts. "
-                "State clearly that live web research and ad-platform data are not connected in this MVP."
+                "Conduct live web research using the Web Search tool when it is available. Search with multiple focused queries "
+                "covering Egyptian ride-hailing competitors (including Uber and Careem), their publicly stated services, "
+                "offers, driver propositions, market/regulatory developments, and credible Egypt-specific market evidence. "
+                "Prioritize official company pages, government/regulatory sources, and reputable dated publications. "
+                "Return: business objective; a findings table with claim, source title, exact URL, publication date when available, "
+                "and confidence; competitor comparison; assumptions; key unknowns; and data still requiring primary research. "
+                "Do not invent market shares, prices, CPM/CPC/CPA values, audience sizes, or competitor facts. "
+                "Never present a search snippet as a confirmed fact without qualification. If search is unavailable or returns "
+                "insufficient evidence, say so explicitly and do not claim that live verification occurred. "
+                "Ad-platform account data is not connected."
             ),
             expected_output="A concise research memo with facts, assumptions, unknowns, and verification needs.",
             agent=researcher,
